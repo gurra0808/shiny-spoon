@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Retro Racer</title>
+  <style>
+    /*
+      Simple CSS styling to center the game on the page and give it a
+      retro‑themed look. The body uses a dark background to make the
+      road and objects stand out. The canvas itself has a thin border
+      reminiscent of old CRT monitors.
+    */
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      background: #08121a;
+      color: #e0e0e0;
+      font-family: "Courier New", Courier, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+    }
+    h1 {
+      margin-top: 20px;
+      font-size: 32px;
+      color: #fafafa;
+      text-shadow: 2px 2px 0 #000;
+    }
+    #game-container {
+      position: relative;
+    }
+    canvas {
+      background: #003366; /* deep blue sky behind the road */
+      border: 4px solid #444;
+      display: block;
+    }
+    #overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background-color: rgba(0,0,0,0.5);
+      color: #fff;
+      font-size: 32px;
+      font-weight: bold;
+      text-align: center;
+      visibility: hidden;
+    }
+  </style>
+</head>
+<body>
+  <h1>Retro Racer</h1>
+  <div id="game-container">
+    <canvas id="game" width="800" height="600"></canvas>
+    <div id="overlay"></div>
+  </div>
+  <script>
+    /*
+      RETRO RACER
+
+      This is a lightweight pseudo‑3D racing game inspired by classic
+      arcade racers.  The road is drawn as a series of trapezoids that
+      shrink toward a horizon to create a sense of depth.  Obstacles
+      occasionally appear on the road and must be avoided by steering
+      left or right.  Colliding with an obstacle causes the game to
+      end.  Press 'R' to restart.
+
+      The game uses world coordinates measured in abstract units.  The
+      road is one unit wide at z=1 and shrinks proportionally as z
+      increases.  The player's view sits at z=0 looking forward along
+      the positive z axis, with the camera elevated one unit above
+      ground level.  We use a simple perspective projection where the
+      screen coordinates of a 3D point are computed from the ratio
+      cameraDepth / (z - cameraZ).  The horizontal and vertical
+      positions are scaled by half the canvas dimensions to convert
+      normalized coordinates into pixels.
+    */
+
+    (function() {
+      const canvas   = document.getElementById('game');
+      const ctx      = canvas.getContext('2d');
+      const width    = canvas.width;
+      const height   = canvas.height;
+
+      // Road and camera configuration.  Changing these values will
+      // significantly affect the look and feel of the game.
+      const roadWidth      = 0.9;       // world units: width of the road at z=1
+      const segmentLength  = 1;         // world units per segment
+      const totalSegments  = 400;       // number of segments in the repeating track
+      const drawDistance   = 200;       // how many segments ahead to draw each frame
+      const cameraHeight   = 1;         // height of the camera above the road (world units)
+      const cameraDepth    = 1;         // controls perspective scaling: scale = cameraDepth / dz
+      const playerZ        = 1;         // forward distance of player from camera (world units)
+      const maxSpeed       = 30;        // maximum forward speed (units per second)
+      const accel          = 20;        // acceleration when holding up arrow (units per second^2)
+      const brake          = 40;        // deceleration when holding down arrow (units per second^2)
+      const offRoadDecel   = 10;        // deceleration when off road
+      const offRoadLimit   = 15;        // speed limit when off road
+      const steerSpeed     = 1.5;       // lateral speed (units of roadWidth per second)
+      const lanes          = 3;         // number of lanes (for obstacle placement)
+
+      // Colours for alternating road segments.  Using two shades
+      // creates the illusion of motion as the stripes pass the
+      // player's viewpoint.
+      const COLORS = {
+        dark: '#505050',
+        light: '#707070',
+        shoulder: '#226622',
+        laneMarker: '#ffffff',
+        obstacle: '#d01010',
+        sky: '#003366',
+      };
+
+      // Data structure representing each segment of road.  Each
+      // segment stores its index (used to calculate colours) and
+      // references to two world points: p1 at the near edge and p2
+      // one segment farther along the road.  When projecting a
+      // segment, the world coordinates remain constant and only the
+      // camera position changes.
+      let segments = [];
+      for (let i = 0; i < totalSegments; i++) {
+        // Choose the colour based on the segment index.  We group
+        // segments into blocks of 3 so the stripes are long enough
+        // to be visible during motion.
+        const colour = (Math.floor(i / 3) % 2 === 0) ? COLORS.dark : COLORS.light;
+        const seg = {
+          index: i,
+          color: colour,
+          p1: {
+            world: { x: 0, y: 0, z: i * segmentLength },
+            camera: {},
+            screen: {}
+          },
+          p2: {
+            world: { x: 0, y: 0, z: (i + 1) * segmentLength },
+            camera: {},
+            screen: {}
+          },
+          obstacle: null
+        };
+        segments.push(seg);
+      }
+
+      // Populate a subset of segments with obstacles.  Obstacles are
+      // distributed evenly along the track, but randomised between
+      // lanes.  Each obstacle stores its lateral offset in world
+      // coordinates (between -0.5 and 0.5) so that it can be
+      // positioned relative to the road centre.
+      const obstacleFrequency = 20; // place an obstacle every N segments on average
+      for (let i = 10; i < totalSegments; i += obstacleFrequency) {
+        if (Math.random() < 0.75) {
+          const lane = Math.floor(Math.random() * lanes); // which lane (0..lanes-1)
+          const laneOffset = ((lane + 0.5) / lanes) - 0.5; // map lane to [-0.5, 0.5]
+          segments[i].obstacle = {
+            offsetX: laneOffset,
+          };
+        }
+      }
+
+      // Game state variables.
+      let position  = 0;     // current world position along the road
+      let speed     = 0;     // current forward speed
+      let playerX   = 0;     // player's lateral position relative to road centre [-1..1]
+      let running   = true;  // flag controlling whether the game is active
+
+      // Input state flags.
+      const keys = {
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        reset: false,
+      };
+
+      // Handle key presses and releases.  The arrow keys move the
+      // player left and right and control speed.  Pressing 'R'
+      // restarts the game when crashed.
+      document.addEventListener('keydown', (e) => {
+        switch (e.key) {
+          case 'ArrowLeft':
+          case 'a':
+            keys.left = true;
+            break;
+          case 'ArrowRight':
+          case 'd':
+            keys.right = true;
+            break;
+          case 'ArrowUp':
+          case 'w':
+            keys.up = true;
+            break;
+          case 'ArrowDown':
+          case 's':
+            keys.down = true;
+            break;
+          case 'r':
+          case 'R':
+            keys.reset = true;
+            break;
+        }
+      });
+      document.addEventListener('keyup', (e) => {
+        switch (e.key) {
+          case 'ArrowLeft':
+          case 'a':
+            keys.left = false;
+            break;
+          case 'ArrowRight':
+          case 'd':
+            keys.right = false;
+            break;
+          case 'ArrowUp':
+          case 'w':
+            keys.up = false;
+            break;
+          case 'ArrowDown':
+          case 's':
+            keys.down = false;
+            break;
+          case 'r':
+          case 'R':
+            // We clear the reset flag on release so it only
+            // triggers once per press.
+            break;
+        }
+      });
+
+      /**
+       * Find the segment corresponding to a given world position.
+       * Since the track repeats, we wrap around using the modulo
+       * operator.  The segment index is simply the integer part of
+       * position divided by the segment length.
+       * @param {number} zPos The world z coordinate.
+       * @returns {object} The segment at that position.
+       */
+      function findSegment(zPos) {
+        const index = Math.floor(zPos / segmentLength) % totalSegments;
+        return segments[index >= 0 ? index : index + totalSegments];
+      }
+
+      /**
+       * Project a world point into screen space.  See the comment at
+       * the top of the file for a description of the math.  The
+       * function returns the scale as well as pixel x, y, and road
+       * width for the projected point.
+       *
+       * @param {object} p An object with a world property containing x, y, z.
+       * @param {number} cameraX The camera's x position in world units.
+       * @param {number} cameraY The camera's y position in world units.
+       * @param {number} cameraZ The camera's z position in world units.
+       * @returns {object} An object with scale, x, y, and w properties.
+       */
+      function projectPoint(p, cameraX, cameraY, cameraZ) {
+        const dz = p.world.z - cameraZ;
+        const dx = p.world.x - cameraX;
+        const dy = p.world.y - cameraY;
+        const scale = cameraDepth / dz;
+        // Normalised coordinates (range [-1,1]) are scaled by half the
+        // canvas width and height to convert to pixel values.  The
+        // vertical coordinate is inverted because the canvas origin
+        // lies at the top left.
+        const screenX = (1 + scale * dx) * width * 0.5;
+        const screenY = (1 - scale * dy) * height * 0.5;
+        // The projected road width at this depth.  We scale by
+        // width/2 so that roadWidth=1 covers half the screen when
+        // scale=1.  Adjusting roadWidth changes how wide the road
+        // appears at the bottom of the screen.
+        const screenW = scale * roadWidth * width * 0.5;
+        return { scale, x: screenX, y: screenY, w: screenW };
+      }
+
+      /**
+       * Draw a single trapezoid representing a road segment.  The
+       * trapezoid is defined by two lines: the near edge from x1±w1
+       * to y1 and the far edge from x2±w2 to y2.  Colours alternate
+       * every few segments to give a stripe effect.
+       *
+       * @param {number} x1 The screen x coordinate of the near segment centre.
+       * @param {number} y1 The screen y coordinate of the near segment centre.
+       * @param {number} w1 The half width of the near segment in pixels.
+       * @param {number} x2 The screen x coordinate of the far segment centre.
+       * @param {number} y2 The screen y coordinate of the far segment centre.
+       * @param {number} w2 The half width of the far segment in pixels.
+       * @param {string} color The fill colour for this road stripe.
+       */
+      function drawSegment(x1, y1, w1, x2, y2, w2, color) {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(x1 - w1, y1);
+        ctx.lineTo(x1 + w1, y1);
+        ctx.lineTo(x2 + w2, y2);
+        ctx.lineTo(x2 - w2, y2);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      /**
+       * Draw an obstacle as a simple rectangle.  The obstacle is
+       * anchored at its bottom centre; its size scales with depth
+       * relative to the camera.  When the obstacle is very far away
+       * it will effectively disappear from view.
+       *
+       * @param {number} x Screen x coordinate of the object's base.
+       * @param {number} y Screen y coordinate of the object's base.
+       * @param {number} scale The perspective scale factor.
+       */
+      function drawObstacle(x, y, scale) {
+        // Base obstacle dimensions relative to road width.  We use a
+        // fraction of roadWidth for the object width so that it
+        // appears to occupy a lane when close to the player.
+        const baseWidthUnits  = roadWidth * 0.3;
+        const baseHeightUnits = baseWidthUnits * 1.5;
+        const objW = scale * baseWidthUnits * width * 0.5;
+        const objH = scale * baseHeightUnits * height * 0.5;
+        if (objW < 1 || objH < 1) return; // too small to draw
+        ctx.fillStyle = COLORS.obstacle;
+        ctx.fillRect(x - objW / 2, y - objH, objW, objH);
+      }
+
+      /**
+       * Reset the game state to start a new run.  Called at
+       * beginning and whenever the player presses 'R' after crashing.
+       */
+      function resetGame() {
+        position = 0;
+        speed    = 0;
+        playerX  = 0;
+        running  = true;
+        document.getElementById('overlay').style.visibility = 'hidden';
+      }
+
+      /**
+       * Update the game simulation based on elapsed time.
+       * @param {number} dt Time step in seconds.
+       */
+      function update(dt) {
+        // Handle acceleration and braking.
+        if (keys.up)    speed += accel * dt;
+        if (keys.down)  speed -= brake * dt;
+        // Natural deceleration when no input.
+        if (!keys.up && !keys.down) {
+          speed -= 10 * dt;
+        }
+        // Clamp speed to range [0, maxSpeed].
+        speed = Math.max(0, Math.min(speed, maxSpeed));
+
+        // Off‑road penalty: if the player is outside the road boundaries
+        // we slow the car down.  We estimate the road boundary at
+        // z=playerZ by projecting a point at that depth and using the
+        // resulting half width as the allowable lateral range.
+        const boundaryPoint = projectPoint({ world: { x: 0, y: 0, z: position + playerZ } }, 0, -cameraHeight, 0);
+        const roadHalfWidth = boundaryPoint.w;
+        const playerScreenX = (1 - playerX * roadWidth) * width * 0.5; // where the player would appear if drawn
+        if (playerScreenX < (width / 2 - roadHalfWidth) || playerScreenX > (width / 2 + roadHalfWidth)) {
+          speed -= offRoadDecel * dt;
+          if (speed > offRoadLimit) speed = offRoadLimit;
+        }
+
+        // Update position along the road.
+        position += speed * dt;
+        // Wrap around when we reach the end of the track.
+        const maxZ = totalSegments * segmentLength;
+        if (position >= maxZ) position -= maxZ;
+        if (position < 0) position += maxZ;
+
+        // Lateral movement.
+        const dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+        playerX += dir * steerSpeed * dt;
+        // Clamp to [-1,1] so the player cannot wander infinitely.
+        playerX = Math.max(-1, Math.min(1, playerX));
+      }
+
+      /**
+       * Render the current frame.  The road segments are drawn in
+       * order from farthest to nearest; obstacles are drawn on top
+       * after their segments have been rendered.  Finally the
+       * player's car is drawn as a simple rectangle.
+       */
+      function render() {
+        // Clear the background by painting the sky colour.
+        ctx.fillStyle = COLORS.sky;
+        ctx.fillRect(0, 0, width, height);
+
+        // Determine the current segment and the offset within it.
+        const baseSegment = findSegment(position);
+        const baseIndex   = baseSegment.index;
+        const basePercent = (position % segmentLength) / segmentLength;
+        let maxY = height;
+
+        // Draw segments from farthest to nearest.
+        for (let n = 0; n < drawDistance; n++) {
+          const segment = segments[(baseIndex + n) % totalSegments];
+          // Compute projection for the near and far points of this segment.
+          // The camera is located at (playerX*roadWidth, -cameraHeight, position + playerZ).
+          const cameraX = playerX * roadWidth;
+          const cameraY = -cameraHeight;
+          const cameraZ = position + playerZ;
+
+          // Adjust world positions for p1 and p2 so that the segment we
+          // start drawing from is smoothly connected.  We subtract
+          // basePercent to account for how far into the current
+          // segment we've advanced.  Without this the road would
+          // appear to jump forward by one whole segment each time
+          // position crosses a segment boundary.
+          const p1worldz = segment.p1.world.z - basePercent;
+          const p2worldz = segment.p2.world.z - basePercent;
+          const p1 = {
+            world: { x: segment.p1.world.x, y: segment.p1.world.y, z: p1worldz },
+          };
+          const p2 = {
+            world: { x: segment.p2.world.x, y: segment.p2.world.y, z: p2worldz },
+          };
+
+          const proj1 = projectPoint(p1, cameraX, cameraY, cameraZ);
+          const proj2 = projectPoint(p2, cameraX, cameraY, cameraZ);
+
+          // Skip segments that are behind the camera or fully
+          // clipped by previously drawn segments.  We use proj2.y
+          // because the far edge of this segment must be above
+          // (closer to the top of the screen) the far edge of the
+          // segment drawn in the previous iteration.
+          if (proj1.scale <= 0 || proj2.y >= maxY) continue;
+          maxY = proj2.y;
+          drawSegment(proj1.x, proj1.y, proj1.w, proj2.x, proj2.y, proj2.w, segment.color);
+
+          // Draw obstacle if present.  We place the obstacle halfway
+          // along the segment so that it sits between p1 and p2.  Its
+          // world z coordinate therefore lies between the two world
+          // z coordinates of the segment.
+          if (segment.obstacle) {
+            const obsZ = (segment.p1.world.z + segment.p2.world.z) / 2 - basePercent;
+            const obsWorld = {
+              x: segment.obstacle.offsetX * roadWidth,
+              y: 0,
+              z: obsZ
+            };
+            const projObs = projectPoint({ world: obsWorld }, cameraX, cameraY, cameraZ);
+            // Only draw the obstacle if it is in front of the camera.
+            if (projObs.scale > 0) {
+              drawObstacle(projObs.x, projObs.y, projObs.scale);
+              // Collision detection: when the obstacle is very
+              // close (z small) and our lateral distance is small,
+              // the player crashes.
+              const dz = obsWorld.z - (position - Math.floor(position / segmentLength) * segmentLength);
+              // We convert obsWorld.z to real world coordinate by adding basePercent.
+              const worldDistance = obsWorld.z;
+              if (worldDistance < playerZ + 0.5) {
+                const dx = (segment.obstacle.offsetX - playerX);
+                if (Math.abs(dx) < 0.25 && speed > 5) {
+                  running = false;
+                  speed = 0;
+                  document.getElementById('overlay').textContent = 'CRASH! Press R to restart';
+                  document.getElementById('overlay').style.visibility = 'visible';
+                }
+              }
+            }
+          }
+        }
+
+        // Draw the player as a simple car silhouette at the bottom of
+        // the screen.  We project a point just ahead of the player to
+        // find the road width at that depth and align the car to the
+        // road.  The player's car is drawn using world units
+        // independent of roadWidth so that it remains the same size
+        // regardless of how wide the road is configured.
+        const playerProj = projectPoint({ world: { x: playerX * roadWidth, y: 0, z: position + playerZ } }, playerX * roadWidth, -cameraHeight, position + playerZ);
+        const carWidthUnits  = roadWidth * 0.3;
+        const carHeightUnits = carWidthUnits * 1.5;
+        const carW = playerProj.scale * carWidthUnits * width * 0.5;
+        const carH = playerProj.scale * carHeightUnits * height * 0.5;
+        // Draw the player's car slightly above the bottom of the
+        // screen to ensure it is visible even when no road segments
+        // are drawn there.  We clamp to avoid drawing off screen.
+        const carX = (1 + (-playerX)) * width * 0.5;
+        const carY = height - carH - 20;
+        ctx.fillStyle = '#ffcc00';
+        ctx.fillRect(carX - carW / 2, carY, carW, carH);
+
+        // Display HUD information: distance and speed.  We convert
+        // distance to metres by scaling by 100 and round both
+        // values for readability.
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '16px Courier New, monospace';
+        ctx.textBaseline = 'top';
+        const distance = Math.floor(position * 100);
+        const speedDisplay = Math.floor(speed * 10);
+        ctx.fillText(`Distance: ${distance} m`, 10, 10);
+        ctx.fillText(`Speed: ${speedDisplay} km/h`, 10, 28);
+      }
+
+      // Main game loop.  Uses requestAnimationFrame to update and
+      // render at the refresh rate of the display.  We compute the
+      // elapsed time since the last frame to keep the simulation
+      // time‑based rather than frame‑based.
+      let lastTime = null;
+      function frame(timestamp) {
+        if (!lastTime) lastTime = timestamp;
+        const dt = (timestamp - lastTime) / 1000;
+        lastTime = timestamp;
+        if (running) {
+          update(dt);
+        } else {
+          // Wait for reset key.
+          if (keys.reset) {
+            keys.reset = false;
+            resetGame();
+          }
+        }
+        render();
+        window.requestAnimationFrame(frame);
+      }
+      resetGame();
+      window.requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
