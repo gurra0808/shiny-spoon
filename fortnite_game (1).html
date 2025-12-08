@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<!--
+  Simple 3D shooter game built with Three.js.
+  The game uses first‑person pointer‑lock controls so you can walk around a
+  landscape and shoot targets.  When you click to shoot a target the raycaster
+  removes the target from the scene and increments your score.  Use the WASD
+  keys to move, the space bar to jump and the mouse to look around.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>3D Shooter Game</title>
+  <style>
+    /* Full‑screen layout and general styling */
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      font-family: sans-serif;
+    }
+
+    /* Score readout in the top left corner */
+    #score {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      color: #fff;
+      z-index: 100;
+      font-size: 18px;
+      user-select: none;
+    }
+
+    /* Simple crosshair using two thin lines */
+    #crosshair {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 20px;
+      height: 20px;
+      margin-left: -10px;
+      margin-top: -10px;
+      z-index: 100;
+      pointer-events: none;
+    }
+    #crosshair:before, #crosshair:after {
+      content: "";
+      position: absolute;
+      background: rgba(255,255,255,0.9);
+    }
+    /* vertical line */
+    #crosshair:before {
+      left: 50%;
+      top: 0;
+      width: 2px;
+      height: 100%;
+      transform: translateX(-50%);
+    }
+    /* horizontal line */
+    #crosshair:after {
+      top: 50%;
+      left: 0;
+      width: 100%;
+      height: 2px;
+      transform: translateY(-50%);
+    }
+
+    /* Intro overlay displayed before locking the pointer */
+    #overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      background: rgba(0, 0, 0, 0.7);
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 200;
+      text-align: center;
+    }
+    #overlay h1 {
+      margin: 0 0 20px;
+      font-size: 36px;
+    }
+    #overlay p {
+      margin: 5px 0;
+      font-size: 16px;
+    }
+    #overlay button {
+      margin-top: 20px;
+      padding: 10px 20px;
+      font-size: 18px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="score">Score: 0</div>
+  <div id="crosshair"></div>
+  <div id="overlay">
+    <h1>Click to play</h1>
+    <p>Move: WASD &nbsp;|&nbsp; Jump: Space &nbsp;|&nbsp; Shoot: Left click</p>
+    <p>Press once to lock your cursor and begin.</p>
+  </div>
+
+  <script type="module">
+    // Import Three.js modules from a CDN.  Three.js provides WebGL features and
+    // the PointerLockControls helper which captures the mouse for first‑person
+    // navigation.  The docs describe how pointer locking improves user control
+    // by keeping the pointer inside the game window so the camera responds
+    // smoothly to movement【724950577681550†L33-L41】.
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.156.1/build/three.module.js';
+    import { PointerLockControls } from 'https://cdn.jsdelivr.net/npm/three@0.156.1/examples/jsm/controls/PointerLockControls.js';
+
+    let camera, scene, renderer, controls;
+    const objects = [];
+    let raycaster;
+    // Movement flags
+    let moveForward = false;
+    let moveBackward = false;
+    let moveLeft = false;
+    let moveRight = false;
+    let canJump = false;
+    // Movement vectors
+    const velocity = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    let prevTime = performance.now();
+    let score = 0;
+
+    // DOM references
+    const overlay = document.getElementById('overlay');
+    const scoreElement = document.getElementById('score');
+
+    init();
+    animate();
+
+    /**
+     * Set up the world, controls and event listeners.
+     */
+    function init() {
+      // Create camera
+      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 1, 2000);
+      camera.position.y = 10;
+
+      // Create scene with light sky and fog reminiscent of Fortnite
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x87ceeb);  // sky blue
+      scene.fog = new THREE.Fog(0x87ceeb, 0, 1500);
+
+      // Ambient and directional lighting for softer shadows and highlights
+      const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
+      hemiLight.position.set(0, 200, 0);
+      scene.add(hemiLight);
+      const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+      dirLight.position.set(50, 200, 100);
+      dirLight.castShadow = true;
+      scene.add(dirLight);
+
+      // Pointer lock controls capture the pointer and give responsive camera movement
+      controls = new PointerLockControls(camera, document.body);
+      // When the player clicks the overlay, attempt to lock the pointer.  Some
+      // browsers may not allow pointer lock for local files or may fail
+      // silently.  To ensure the tutorial overlay does not block play if the
+      // pointer lock cannot be obtained, hide the overlay immediately.  If
+      // pointer lock is not available the controls will still respond to mouse
+      // movement, albeit with the cursor visible.
+      overlay.addEventListener('click', function () {
+        // Attempt to lock the pointer.  If the call fails nothing happens.
+        controls.lock();
+        // Hide the overlay right away to let the player play even if
+        // pointer lock cannot be obtained.  The lock event will also
+        // hide the overlay if it fires.
+        overlay.style.display = 'none';
+      });
+      controls.addEventListener('lock', function () {
+        overlay.style.display = 'none';
+      });
+      controls.addEventListener('unlock', function () {
+        overlay.style.display = 'flex';
+      });
+      scene.add(controls.getObject ? controls.getObject() : controls.camera);
+
+      // Event listeners for movement and shooting
+      document.addEventListener('keydown', onKeyDown);
+      document.addEventListener('keyup', onKeyUp);
+      document.addEventListener('mousedown', onMouseDown);
+
+      // Floor: deformed plane with subtle random height variation
+      const floorGeo = new THREE.PlaneGeometry(2000, 2000, 100, 100);
+      floorGeo.rotateX(-Math.PI / 2);
+      const pos = floorGeo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i) + (Math.random() * 20 - 10);
+        const y = Math.random() * 2;
+        const z = pos.getZ(i) + (Math.random() * 20 - 10);
+        pos.setXYZ(i, x, y, z);
+      }
+      floorGeo.computeVertexNormals();
+      const floorMat = new THREE.MeshLambertMaterial({ color: 0x228B22 });
+      const floor = new THREE.Mesh(floorGeo, floorMat);
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      // Populate the world with targets (red cubes)
+      const boxGeo = new THREE.BoxGeometry(20, 20, 20);
+      for (let i = 0; i < 60; i++) {
+        const boxMat = new THREE.MeshLambertMaterial({ color: 0xff4d4d });
+        const box = new THREE.Mesh(boxGeo, boxMat);
+        // Position cubes on a grid, randomising each axis for variety
+        box.position.x = Math.floor(Math.random() * 40 - 20) * 25;
+        box.position.y = 10;
+        box.position.z = Math.floor(Math.random() * 40 - 20) * 25;
+        scene.add(box);
+        objects.push(box);
+      }
+
+      // Set up raycaster for shooting
+      raycaster = new THREE.Raycaster();
+
+      // Renderer
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      document.body.appendChild(renderer.domElement);
+
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    /**
+     * Handle window resizing to keep the perspective correct.
+     */
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    /**
+     * React to key presses by setting movement flags.  This logic mirrors
+     * the pointer lock example from the Three.js docs where the `onKeyDown`
+     * callback sets flags for forward/backward/left/right and jumping【371381619263045†L117-L145】.
+     */
+    function onKeyDown(event) {
+      switch (event.code) {
+        case 'ArrowUp':
+        case 'KeyW':
+          moveForward = true;
+          break;
+        case 'ArrowLeft':
+        case 'KeyA':
+          moveLeft = true;
+          break;
+        case 'ArrowDown':
+        case 'KeyS':
+          moveBackward = true;
+          break;
+        case 'ArrowRight':
+        case 'KeyD':
+          moveRight = true;
+          break;
+        case 'Space':
+          if (canJump === true) velocity.y += 350;
+          canJump = false;
+          break;
+      }
+    }
+
+    /**
+     * Unset movement flags when keys are released.  This is the companion
+     * function to onKeyDown and follows the same control scheme as the
+     * example【371381619263045†L150-L174】.
+     */
+    function onKeyUp(event) {
+      switch (event.code) {
+        case 'ArrowUp':
+        case 'KeyW':
+          moveForward = false;
+          break;
+        case 'ArrowLeft':
+        case 'KeyA':
+          moveLeft = false;
+          break;
+        case 'ArrowDown':
+        case 'KeyS':
+          moveBackward = false;
+          break;
+        case 'ArrowRight':
+        case 'KeyD':
+          moveRight = false;
+          break;
+      }
+    }
+
+    /**
+     * Listen for mouse clicks and shoot when the left button is pressed.  The
+     * Three.js forum explains that a simple hitscan (instant) weapon can be
+     * implemented by casting a ray from the camera in the direction it faces
+     * whenever the player clicks【664057272441386†L74-L81】.
+     */
+    function onMouseDown(event) {
+      // Only fire when pointer is locked and left mouse button (0) is pressed
+      if (controls.isLocked && event.button === 0) {
+        shoot();
+      }
+    }
+
+    /**
+     * Cast a ray forward from the camera and remove the first intersected
+     * target.  This simulates an instantaneous bullet (hitscan) where the
+     * projectile travels infinitely fast.  When a target is hit, increment the
+     * score and update the display.
+     */
+    function shoot() {
+      // Determine origin and direction of the shot
+      const origin = new THREE.Vector3();
+      origin.copy(camera.position);
+      const directionVector = new THREE.Vector3();
+      camera.getWorldDirection(directionVector);
+      raycaster.set(origin, directionVector);
+      // Only test against our list of target objects
+      const intersects = raycaster.intersectObjects(objects, false);
+      if (intersects.length > 0) {
+        const hit = intersects[0].object;
+        // Remove the hit object from the scene and the list
+        scene.remove(hit);
+        const idx = objects.indexOf(hit);
+        if (idx > -1) objects.splice(idx, 1);
+        score++;
+        scoreElement.textContent = 'Score: ' + score;
+      }
+    }
+
+    /**
+     * Main animation loop.  Update the player's velocity based on input,
+     * integrate movement and render the scene.  This loop follows the same
+     * principles as the pointer lock example, applying friction and gravity
+     * to the velocity and ensuring the player does not fall below the floor
+     *【371381619263045†L277-L320】.
+     */
+    function animate() {
+      requestAnimationFrame(animate);
+      const time = performance.now();
+      if (controls.isLocked) {
+        const delta = (time - prevTime) / 1000;
+        // Dampen velocity to simulate friction
+        velocity.x -= velocity.x * 10.0 * delta;
+        velocity.z -= velocity.z * 10.0 * delta;
+        // Apply gravity
+        velocity.y -= 9.8 * 100.0 * delta;
+        // Determine movement direction from flags
+        direction.z = Number(moveForward) - Number(moveBackward);
+        direction.x = Number(moveRight) - Number(moveLeft);
+        direction.normalize();
+        // Accelerate in response to input
+        if (moveForward || moveBackward) velocity.z -= direction.z * 400.0 * delta;
+        if (moveLeft || moveRight) velocity.x -= direction.x * 400.0 * delta;
+        // Move the camera via the controls
+        controls.moveRight(-velocity.x * delta);
+        controls.moveForward(-velocity.z * delta);
+        camera.position.y += velocity.y * delta;
+        // Prevent falling through the floor
+        if (camera.position.y < 10) {
+          velocity.y = 0;
+          camera.position.y = 10;
+          canJump = true;
+        }
+      }
+      prevTime = time;
+      renderer.render(scene, camera);
+    }
+  </script>
+</body>
+</html>
