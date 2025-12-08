@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simple Parkour Game</title>
+  <style>
+    /* Basic styling for the page */
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: sans-serif;
+      background: linear-gradient(to top, #cddafd 20%, #87ceeb 100%);
+    }
+
+    #game-container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    canvas {
+      display: block;
+      margin: 0 auto;
+      background-color: transparent;
+    }
+
+    #overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      flex-direction: column;
+      background-color: rgba(0, 0, 0, 0.5);
+      color: #fff;
+      font-size: 2rem;
+      font-weight: bold;
+      text-align: center;
+      visibility: hidden;
+    }
+
+    #overlay button {
+      margin-top: 1rem;
+      padding: 0.5rem 1rem;
+      font-size: 1.2rem;
+      border: none;
+      border-radius: 0.5rem;
+      background-color: #ffce00;
+      color: #333;
+      cursor: pointer;
+    }
+
+    #overlay button:hover {
+      background-color: #ffd633;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <div id="overlay">
+      <span id="message">Game Over</span>
+      <button id="restartBtn">Restart</button>
+    </div>
+  </div>
+
+  <script>
+    // New improved parkour game with platforms and crouching controls
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('overlay');
+    const messageElement = document.getElementById('message');
+    const restartBtn = document.getElementById('restartBtn');
+
+    // Set up responsive canvas and update ground/high lane on resize
+    function resizeCanvas() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      updateGround();
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // Game variables
+    let gameSpeed = 6;
+    let gravity = 0.8;
+    let score = 0;
+    let highScore = 0;
+    let obstacles = [];
+    let platforms = [];
+    let powerups = [];
+    let projectiles = [];
+    let gameOver = false;
+    let animationId;
+    // Spawn timers
+    let obstacleTimer = 0;
+    let obstacleInterval = 80;
+    let platformTimer = 0;
+    let platformInterval = 220;
+    // Powerup spawn timer
+    let powerupTimer = 0;
+    let powerupInterval = 300;
+
+    // Invincibility durations for special effects. When a totem saves
+    // the player from colliding with an obstacle, they become
+    // temporarily invincible so they don't immediately collide again. A
+    // star powerup grants a longer invincibility window. Feel free to
+    // adjust these values to tweak difficulty and balance.
+    const INVINCIBILITY_FROM_TOTEM = 120;
+    const INVINCIBILITY_FROM_STAR = 300;
+
+    // Health system parameters. The game now tracks the player's health
+    // instead of ending instantly on collision. Each hit removes
+    // `DAMAGE_PER_HIT` points from the player's health. Health
+    // regenerates by `HEALTH_REGEN_AMOUNT` every
+    // `HEALTH_REGEN_INTERVAL` frames (roughly seconds depending on
+    // framerate). The player starts with `MAX_HEALTH`. A brief
+    // invincibility window after taking damage helps prevent
+    // consecutive hits from draining all health at once.
+    const MAX_HEALTH = 100;
+    const DAMAGE_PER_HIT = 25;
+    const HEALTH_REGEN_INTERVAL = 240; // about 4 seconds at 60 FPS
+    const HEALTH_REGEN_AMOUNT = 5;
+    const INVINCIBILITY_AFTER_HIT = 60; // 1 second of invulnerability
+    const MEDKIT_HEAL = 30;
+
+    // Current health and regen timer. These are reset in startGame().
+    let health = MAX_HEALTH;
+    let healthRegenTimer = 0;
+
+    // Opacity for screen flash effect when taking damage. When the
+    // player loses health, this value is set to a high number and
+    // decays over time. In the game loop we draw a translucent red
+    // overlay using this opacity to highlight damage.
+    let damageFlashOpacity = 0;
+
+    // Inventory to store special abilities
+    const inventory = {
+      fireball: 0,
+      doubleJump: 0,
+      totem: 0,
+      medKit: 0,
+    };
+
+    // Heights
+    // Use var instead of let so these variables are hoisted. These values are
+    // computed in updateGround(). highLaneY is no longer used but kept for
+    // backwards compatibility.
+    var groundHeight = 0;
+    var highLaneY = 0;
+    function updateGround() {
+      // Calculate the ground height based on screen size
+      groundHeight = Math.max(30, canvas.height * 0.1);
+      // highLaneY is not used anymore but assign a reasonable value to prevent NaN
+      highLaneY = canvas.height - groundHeight - 200;
+    }
+
+    // Player object definition
+    const player = {
+      width: 50,
+      height: 50,
+      originalWidth: 50,
+      originalHeight: 50,
+      // Display dimensions for smooth animation
+      displayWidth: 50,
+      displayHeight: 50,
+      targetDisplayWidth: 50,
+      targetDisplayHeight: 50,
+      x: 100,
+      y: 0,
+      yVelocity: 0,
+      isJumping: false,
+      isCrouching: false,
+      onPlatform: null,
+      jumpForce: -22,
+      color: '#ffffff',
+      usedDoubleJump: false,
+      invincibleFrames: 0,
+      update() {
+        // Reduce invincibility frames if active
+        if (this.invincibleFrames > 0) {
+          this.invincibleFrames--;
+        }
+        // Apply gravity only if not standing on a platform
+        if (!this.onPlatform) {
+          this.yVelocity += gravity;
+          this.y += this.yVelocity;
+        }
+        // Land on ground
+        if (!this.onPlatform && this.y + this.height > canvas.height - groundHeight) {
+          this.y = canvas.height - groundHeight - this.height;
+          this.yVelocity = 0;
+          this.isJumping = false;
+          this.usedDoubleJump = false;
+        }
+        // Stay aligned with platform if on one
+        if (this.onPlatform) {
+          this.y = this.onPlatform.y - this.height;
+          // If platform moved away horizontally, fall off
+          if (this.x + this.width < this.onPlatform.x || this.x > this.onPlatform.x + this.onPlatform.width) {
+            this.onPlatform = null;
+            this.isJumping = true;
+            this.yVelocity = 2;
+          }
+        }
+
+        // Determine the target visual dimensions based on the player's state
+        if (this.isCrouching) {
+          // Squished jelly: wider and shorter
+          this.targetDisplayHeight = this.originalHeight * 0.5;
+          this.targetDisplayWidth = this.originalWidth * 1.2;
+        } else if (this.isJumping) {
+          if (this.yVelocity < 0) {
+            // Rising: stretch slightly vertically, narrower horizontally
+            this.targetDisplayHeight = this.originalHeight * 1.1;
+            this.targetDisplayWidth = this.originalWidth * 0.9;
+          } else {
+            // Falling: still elongated but less so
+            this.targetDisplayHeight = this.originalHeight * 1.05;
+            this.targetDisplayWidth = this.originalWidth * 0.95;
+          }
+        } else {
+          // Landed: flatten slightly
+          this.targetDisplayHeight = this.originalHeight * 0.9;
+          this.targetDisplayWidth = this.originalWidth * 1.1;
+        }
+
+        // Smoothly interpolate display dimensions toward target dimensions
+        const smoothFactor = 0.15;
+        this.displayWidth += (this.targetDisplayWidth - this.displayWidth) * smoothFactor;
+        this.displayHeight += (this.targetDisplayHeight - this.displayHeight) * smoothFactor;
+      },
+      draw() {
+        // Compute a rounded rectangle path for the blob effect
+        const drawW = this.displayWidth;
+        const drawH = this.displayHeight;
+        // Align the bottom of the drawn shape with the bottom of the physical body
+        const drawX = this.x + (this.width - drawW) / 2;
+        const drawY = this.y + this.height - drawH;
+        const radius = Math.min(drawW, drawH) * 0.2;
+        // Change colour when invincible. A reddish hue signals damage or
+        // invulnerability. The hue remains white otherwise.
+        const fillColor = this.invincibleFrames > 0 ? '#ff4444' : this.color;
+        ctx.fillStyle = fillColor;
+        ctx.beginPath();
+        // If roundRect is available use it, otherwise draw manually
+        if (ctx.roundRect) {
+          ctx.roundRect(drawX, drawY, drawW, drawH, radius);
+        } else {
+          // Manual rounded rect
+          ctx.moveTo(drawX + radius, drawY);
+          ctx.lineTo(drawX + drawW - radius, drawY);
+          ctx.quadraticCurveTo(drawX + drawW, drawY, drawX + drawW, drawY + radius);
+          ctx.lineTo(drawX + drawW, drawY + drawH - radius);
+          ctx.quadraticCurveTo(drawX + drawW, drawY + drawH, drawX + drawW - radius, drawY + drawH);
+          ctx.lineTo(drawX + radius, drawY + drawH);
+          ctx.quadraticCurveTo(drawX, drawY + drawH, drawX, drawY + drawH - radius);
+          ctx.lineTo(drawX, drawY + radius);
+          ctx.quadraticCurveTo(drawX, drawY, drawX + radius, drawY);
+        }
+        ctx.fill();
+      },
+      jump() {
+        if (!this.isJumping) {
+          // First jump
+          this.yVelocity = this.jumpForce;
+          this.isJumping = true;
+          this.onPlatform = null;
+          this.usedDoubleJump = false;
+        } else if (!this.usedDoubleJump && inventory.doubleJump > 0) {
+          // Use a collected double jump if available
+          inventory.doubleJump -= 1;
+          this.yVelocity = this.jumpForce;
+          this.usedDoubleJump = true;
+        }
+      },
+      crouchDown() {
+        if (!this.isCrouching) {
+          this.isCrouching = true;
+          this.height = this.originalHeight / 2;
+          // Keep player's bottom fixed
+          this.y += this.originalHeight / 2;
+        }
+      },
+      crouchUp() {
+        if (this.isCrouching) {
+          // Move up before restoring height
+          this.y -= this.originalHeight / 2;
+          this.height = this.originalHeight;
+          this.isCrouching = false;
+        }
+      },
+    };
+
+    // Platform class
+    class Platform {
+      constructor() {
+        this.width = 100 + Math.random() * 100;
+        this.height = 20;
+        this.x = canvas.width + Math.random() * 200;
+        // Place platforms at a random height between 150 and 300 pixels above the ground
+        const maxHeight = 300;
+        const minHeight = 150;
+        const maxY = canvas.height - groundHeight - minHeight;
+        const minY = canvas.height - groundHeight - maxHeight;
+        this.y = minY + Math.random() * (maxY - minY);
+        this.speed = gameSpeed;
+        this.color = '#555';
+      }
+      update() {
+        this.x -= this.speed;
+      }
+      draw() {
+        ctx.fillStyle = this.color;
+        ctx.fillRect(this.x, this.y, this.width, this.height);
+      }
+    }
+
+    // Obstacle class
+    class Obstacle {
+      /**
+       * Create an obstacle. There are two types: normal obstacles (the player
+       * must jump over them) and overhead obstacles (the player must crouch
+       * under them). For normal obstacles, the obstacle sits on the lane's
+       * floor and extends upward. For overhead obstacles, the obstacle
+       * hangs down from above the lane with a small gap that only a
+       * crouching player can fit through.
+       * @param {number} laneY - The y coordinate of the lane's top (ground or platform y).
+       * @param {string} type - 'normal' or 'overhead'.
+       */
+      constructor(laneY, type = 'normal') {
+        this.type = type;
+        this.width = 30 + Math.random() * 20;
+        this.speed = gameSpeed;
+        this.x = canvas.width + Math.random() * 200;
+        if (type === 'normal') {
+          this.height = 30 + Math.random() * 40;
+          // Normal obstacles sit on the lane and extend upwards
+          this.y = laneY - this.height;
+          // Choose a greenish color for normal obstacles
+          this.color = '#228B22';
+        } else {
+          // Overhead obstacles are short and hang down
+          this.height = 15 + Math.random() * 15;
+          // The bottom of an overhead obstacle sits just above where a crouching
+          // player could pass. Player's default height is 50; crouched height is 25;
+          // Leave a small clearance of 10 pixels above the crouched player.
+          const clearance = 10;
+          const bottomY = laneY - (player.originalHeight - clearance);
+          this.y = bottomY - this.height;
+          // Overhead obstacles are colored purple
+          this.color = '#663399';
+        }
+      }
+      update() {
+        this.x -= this.speed;
+      }
+      draw() {
+        ctx.fillStyle = this.color;
+        ctx.fillRect(this.x, this.y, this.width, this.height);
+      }
+    }
+
+    // Powerup class: represents items like fireballs that can be collected
+    class Powerup {
+      constructor(laneY, type = 'fireball') {
+        this.type = type;
+        this.width = 20;
+        this.height = 20;
+        this.x = canvas.width + Math.random() * 200;
+        this.speed = gameSpeed;
+        // Powerups float slightly above the lane
+        this.y = laneY - this.height - 10;
+        // Color by type
+        if (type === 'fireball') {
+          this.color = '#ff8c00'; // fireball: dark orange
+        } else if (type === 'doubleJump') {
+          this.color = '#1e90ff'; // double jump: dodger blue
+        } else if (type === 'totem') {
+          this.color = '#20b2aa'; // totem: light sea green
+        } else if (type === 'star') {
+          this.color = '#ffd700'; // star: golden yellow
+        } else if (type === 'medKit') {
+          this.color = '#dc143c'; // medKit: crimson red
+        } else {
+          this.color = '#00bfff';
+        }
+      }
+      update() {
+        this.x -= this.speed;
+      }
+      draw() {
+        ctx.fillStyle = this.color;
+        // Medkits are drawn as a red cross instead of a circle. All
+        // other powerups are circular.
+        if (this.type === 'medKit') {
+          const cx = this.x + this.width / 2;
+          const cy = this.y + this.height / 2;
+          const size = this.width;
+          const barThickness = size * 0.3;
+          // Horizontal bar
+          ctx.fillRect(cx - size / 2, cy - barThickness / 2, size, barThickness);
+          // Vertical bar
+          ctx.fillRect(cx - barThickness / 2, cy - size / 2, barThickness, size);
+        } else {
+          ctx.beginPath();
+          ctx.arc(this.x + this.width / 2, this.y + this.height / 2, this.width / 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Projectile class: fired from the player to destroy obstacles
+    class Projectile {
+      constructor() {
+        this.width = 15;
+        this.height = 15;
+        // Spawn at player's front mid-point
+        this.x = player.x + player.width;
+        this.y = player.y + player.height / 2 - this.height / 2;
+        this.speed = gameSpeed + 6; // faster than obstacles
+        this.color = '#ff4500'; // orange-red
+      }
+      update() {
+        this.x += this.speed;
+      }
+      draw() {
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.arc(this.x + this.width / 2, this.y + this.height / 2, this.width / 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Handle obstacles
+    function handleObstacles() {
+      obstacleTimer++;
+      if (obstacleTimer >= obstacleInterval) {
+        // Decide obstacle type and lane
+        const rand = Math.random();
+        let laneY;
+        let type;
+        if (rand < 0.6) {
+          // 60% chance: normal obstacle on ground
+          laneY = canvas.height - groundHeight;
+          type = 'normal';
+        } else if (rand < 0.8) {
+          // 20% chance: overhead obstacle on ground (requires crouch)
+          laneY = canvas.height - groundHeight;
+          type = 'overhead';
+        } else {
+          // 20% chance: normal obstacle on a random existing platform (if any)
+          if (platforms.length > 0) {
+            const pf = platforms[Math.floor(Math.random() * platforms.length)];
+            laneY = pf.y;
+            type = 'normal';
+          } else {
+            laneY = canvas.height - groundHeight;
+            type = 'normal';
+          }
+        }
+        obstacles.push(new Obstacle(laneY, type));
+        obstacleTimer = 0;
+        if (obstacleInterval > 45) obstacleInterval -= 1;
+        if (gameSpeed < 15) gameSpeed += 0.05;
+      }
+      // Update and draw obstacles
+      for (let i = 0; i < obstacles.length; i++) {
+        obstacles[i].update();
+        obstacles[i].draw();
+        if (obstacles[i].x + obstacles[i].width < 0) {
+          obstacles.splice(i, 1);
+          score++;
+          i--;
+        }
+      }
+    }
+
+    // Handle platforms
+    function handlePlatforms() {
+      platformTimer++;
+      if (platformTimer >= platformInterval) {
+        platforms.push(new Platform());
+        platformTimer = 0;
+        if (platformInterval > 120) platformInterval -= 2;
+      }
+      for (let i = 0; i < platforms.length; i++) {
+        platforms[i].update();
+        platforms[i].draw();
+        if (platforms[i].x + platforms[i].width < 0) {
+          platforms.splice(i, 1);
+          i--;
+        }
+      }
+    }
+
+    // Handle powerups: spawn, update, draw, and collect
+    function handlePowerups() {
+      powerupTimer++;
+      if (powerupTimer >= powerupInterval) {
+        // 60% chance on ground, 40% chance on a random platform
+        let laneY;
+        if (Math.random() < 0.6 || platforms.length === 0) {
+          laneY = canvas.height - groundHeight;
+        } else {
+          const pf = platforms[Math.floor(Math.random() * platforms.length)];
+          laneY = pf.y;
+        }
+        // Determine powerup type based on rarity. We want double jumps to
+        // appear most frequently, fireballs next, stars and medkits
+        // occasionally, and totems to be quite rare. Adjust these
+        // thresholds to tune the spawn rates. Probabilities:
+        // totem ~10%, star ~15%, fireball ~30%, double jump ~35%, med kit ~10%.
+        let pType;
+        const r = Math.random();
+        if (r < 0.1) {
+          pType = 'totem';
+        } else if (r < 0.25) {
+          pType = 'star';
+        } else if (r < 0.55) {
+          pType = 'fireball';
+        } else if (r < 0.9) {
+          pType = 'doubleJump';
+        } else {
+          pType = 'medKit';
+        }
+        powerups.push(new Powerup(laneY, pType));
+        powerupTimer = 0;
+        // Optionally decrease interval to increase difficulty
+        if (powerupInterval > 200) powerupInterval -= 1;
+      }
+      for (let i = 0; i < powerups.length; i++) {
+        const pu = powerups[i];
+        pu.speed = gameSpeed; // sync speed
+        pu.update();
+        pu.draw();
+        // Remove off-screen powerups
+        if (pu.x + pu.width < 0) {
+          powerups.splice(i, 1);
+          i--;
+          continue;
+        }
+        // Collect powerup
+        if (checkCollision(player, pu)) {
+          if (pu.type === 'fireball') {
+            inventory.fireball += 1;
+          } else if (pu.type === 'doubleJump') {
+            inventory.doubleJump += 1;
+          } else if (pu.type === 'totem') {
+            inventory.totem += 1;
+          } else if (pu.type === 'star') {
+            // Star grants temporary invincibility when collected. It does not
+            // accumulate in the inventory. The duration is defined by
+            // INVINCIBILITY_FROM_STAR.
+            player.invincibleFrames = Math.max(player.invincibleFrames, INVINCIBILITY_FROM_STAR);
+          } else if (pu.type === 'medKit') {
+            // Med kits are stored in inventory and can be used later to
+            // restore health.
+            inventory.medKit += 1;
+          }
+          powerups.splice(i, 1);
+          i--;
+        }
+      }
+    }
+
+    // Handle projectiles: update, draw, collision with obstacles
+    function handleProjectiles() {
+      for (let i = 0; i < projectiles.length; i++) {
+        const proj = projectiles[i];
+        proj.speed = gameSpeed + 6;
+        proj.update();
+        proj.draw();
+        // Remove projectile if off screen
+        if (proj.x > canvas.width) {
+          projectiles.splice(i, 1);
+          i--;
+          continue;
+        }
+        // Check collision with obstacles
+        for (let j = 0; j < obstacles.length; j++) {
+          const ob = obstacles[j];
+          if (
+            proj.x < ob.x + ob.width &&
+            proj.x + proj.width > ob.x &&
+            proj.y < ob.y + ob.height &&
+            proj.y + proj.height > ob.y
+          ) {
+            // Remove both projectile and obstacle
+            projectiles.splice(i, 1);
+            obstacles.splice(j, 1);
+            i--;
+            // Do not increment score when destroyed by fireball
+            break;
+          }
+        }
+      }
+    }
+
+    // Draw inventory display
+    function drawInventory() {
+      const x = canvas.width - 170;
+      let y = 20;
+      ctx.fillStyle = '#333';
+      ctx.font = '16px monospace';
+      ctx.fillText('Inventory:', x, y);
+      y += 10;
+      // Fireball icon and count
+      y += 20;
+      ctx.fillStyle = '#ff8c00';
+      ctx.beginPath();
+      ctx.arc(x + 15, y, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#333';
+      ctx.fillText('× ' + inventory.fireball, x + 30, y + 5);
+      // Double Jump icon and count
+      y += 25;
+      ctx.fillStyle = '#1e90ff';
+      ctx.beginPath();
+      ctx.arc(x + 15, y, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#333';
+      ctx.fillText('× ' + inventory.doubleJump, x + 30, y + 5);
+      // Totem icon and count
+      y += 25;
+      ctx.fillStyle = '#20b2aa';
+      ctx.beginPath();
+      ctx.arc(x + 15, y, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#333';
+      ctx.fillText('× ' + inventory.totem, x + 30, y + 5);
+
+      // Med kit icon and count (drawn as a small red cross)
+      y += 25;
+      ctx.fillStyle = '#dc143c';
+      // Draw a cross: two perpendicular rectangles
+      const cx = x + 15;
+      const cy = y;
+      const size = 20;
+      const thickness = 6;
+      // Horizontal bar
+      ctx.fillRect(cx - size / 2, cy - thickness / 2, size, thickness);
+      // Vertical bar
+      ctx.fillRect(cx - thickness / 2, cy - size / 2, thickness, size);
+      ctx.fillStyle = '#333';
+      ctx.fillText('× ' + inventory.medKit, x + 30, y + 5);
+    }
+
+    // Draw ground and lane indicator
+    function drawGround() {
+      ctx.fillStyle = '#8b4513';
+      ctx.fillRect(0, canvas.height - groundHeight, canvas.width, groundHeight);
+      // Removed high lane indicator line for multi-layer platforms
+    }
+
+    // Collision detection
+    function checkCollision(p, obj) {
+      return (
+        p.x < obj.x + obj.width &&
+        p.x + p.width > obj.x &&
+        p.y < obj.y + obj.height &&
+        p.y + p.height > obj.y
+      );
+    }
+
+    function drawScore() {
+      ctx.fillStyle = '#333';
+      ctx.font = '20px monospace';
+      ctx.fillText('Score: ' + score, 20, 30);
+      ctx.fillText('High Score: ' + highScore, 20, 60);
+    }
+
+    // Draw the player's health bar and numeric display. The bar is a
+    // simple rectangle that fills based on the percentage of health
+    // remaining. Text shows the exact current and maximum health.
+    function drawHealth() {
+      const barWidth = 160;
+      const barHeight = 15;
+      const barX = 20;
+      const barY = 90;
+      // Border
+      ctx.strokeStyle = '#333';
+      ctx.strokeRect(barX, barY, barWidth, barHeight);
+      // Fill based on health ratio
+      const ratio = health / MAX_HEALTH;
+      ctx.fillStyle = '#ff6347';
+      ctx.fillRect(barX, barY, barWidth * ratio, barHeight);
+      // Text showing numeric HP
+      ctx.fillStyle = '#333';
+      ctx.font = '16px monospace';
+      ctx.fillText('HP: ' + Math.floor(health) + '/' + MAX_HEALTH, barX + barWidth + 10, barY + barHeight - 2);
+    }
+
+    // Main game loop
+    function gameLoop() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawGround();
+      handlePlatforms();
+      handlePowerups();
+      handleObstacles();
+      handleProjectiles();
+      // Landing on platforms: check only when falling
+      if (player.yVelocity >= 0) {
+        for (let i = 0; i < platforms.length; i++) {
+          const pf = platforms[i];
+          if (
+            player.x + player.width > pf.x &&
+            player.x < pf.x + pf.width &&
+            player.y + player.height <= pf.y &&
+            player.y + player.height + player.yVelocity >= pf.y
+          ) {
+            player.onPlatform = pf;
+            player.yVelocity = 0;
+            player.isJumping = false;
+            player.usedDoubleJump = false;
+            break;
+          }
+        }
+      }
+      player.update();
+      player.draw();
+      // Health regeneration: increment timer and restore health at
+      // intervals if below max. This runs every frame.
+      if (health < MAX_HEALTH) {
+        healthRegenTimer++;
+        if (healthRegenTimer >= HEALTH_REGEN_INTERVAL) {
+          health = Math.min(MAX_HEALTH, health + HEALTH_REGEN_AMOUNT);
+          healthRegenTimer = 0;
+        }
+      }
+      // Collision detection with obstacles. If the player is invincible, remove
+      // the obstacle without ending the game. Otherwise, if the player has a
+      // totem of undying in their inventory, consume one, remove the
+      // obstacle, and grant temporary invincibility. Only when the
+      // player has no invincibility and no totems do we end the game.
+      for (let i = 0; i < obstacles.length; i++) {
+        const ob = obstacles[i];
+        if (checkCollision(player, ob)) {
+          // If the player is currently invincible, simply remove the obstacle.
+          if (player.invincibleFrames > 0) {
+            obstacles.splice(i, 1);
+            i--;
+            continue;
+          }
+          // If a totem is available, use it to prevent death.
+          if (inventory.totem > 0) {
+            inventory.totem -= 1;
+            // Grant temporary invincibility so the player doesn't
+            // immediately collide with another obstacle.
+            player.invincibleFrames = Math.max(player.invincibleFrames, INVINCIBILITY_FROM_TOTEM);
+            // Remove the offending obstacle.
+            obstacles.splice(i, 1);
+            i--;
+            continue;
+          }
+          // Otherwise, the player takes damage. Reduce health, grant a
+          // short invincibility window to avoid rapid successive hits,
+          // and remove the obstacle. If health reaches zero, end the
+          // game. Damage is only applied when not invincible and no
+          // totems are available.
+          health -= DAMAGE_PER_HIT;
+          // Trigger a red flash on the whole screen when taking damage
+          damageFlashOpacity = 0.5;
+          // Grant temporary invincibility after being hit
+          player.invincibleFrames = Math.max(player.invincibleFrames, INVINCIBILITY_AFTER_HIT);
+          obstacles.splice(i, 1);
+          i--;
+          if (health <= 0) {
+            endGame();
+            return;
+          }
+          continue;
+        }
+      }
+      drawScore();
+      drawHealth();
+      drawInventory();
+      // Screen flash overlay: apply translucent red layer when damageFlashOpacity > 0.
+      if (damageFlashOpacity > 0) {
+        ctx.fillStyle = 'rgba(255, 0, 0, ' + damageFlashOpacity + ')';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        // Gradually fade the flash effect
+        damageFlashOpacity = Math.max(0, damageFlashOpacity - 0.02);
+      }
+      animationId = requestAnimationFrame(gameLoop);
+    }
+
+    // Start game
+    function startGame() {
+      obstacles = [];
+      platforms = [];
+      powerups = [];
+      projectiles = [];
+      score = 0;
+      gameSpeed = 6;
+      obstacleInterval = 80;
+      platformInterval = 220;
+      obstacleTimer = 0;
+      platformTimer = 0;
+      powerupInterval = 300;
+      powerupTimer = 0;
+      inventory.fireball = 0;
+      inventory.doubleJump = 0;
+      inventory.totem = 0;
+      inventory.medKit = 0;
+      health = MAX_HEALTH;
+      healthRegenTimer = 0;
+      damageFlashOpacity = 0;
+      player.y = canvas.height - groundHeight - player.height;
+      player.yVelocity = 0;
+      player.isJumping = false;
+      player.onPlatform = null;
+      player.usedDoubleJump = false;
+      player.invincibleFrames = 0;
+      overlay.style.visibility = 'hidden';
+      resizeCanvas();
+      updateGround();
+      gameOver = false;
+      gameLoop();
+    }
+
+    // End game
+    function endGame() {
+      gameOver = true;
+      cancelAnimationFrame(animationId);
+      if (score > highScore) {
+        highScore = score;
+      }
+      messageElement.textContent = 'Game Over';
+      overlay.style.visibility = 'visible';
+    }
+
+    // Keyboard controls
+    window.addEventListener('keydown', (e) => {
+      const code = e.code;
+      if (code === 'Space' || code === 'ArrowUp' || code === 'KeyW') {
+        e.preventDefault();
+        player.jump();
+      }
+      if (code === 'ArrowDown' || code === 'KeyS') {
+        e.preventDefault();
+        player.crouchDown();
+      }
+      if (code === 'KeyF') {
+        e.preventDefault();
+        shootProjectile();
+      }
+      // Use a med kit to restore health when pressing H
+      if (code === 'KeyH') {
+        e.preventDefault();
+        useMedKit();
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      const code = e.code;
+      if (code === 'ArrowDown' || code === 'KeyS') {
+        player.crouchUp();
+      }
+    });
+
+    // Fire a projectile if the player has one in inventory
+    function shootProjectile() {
+      if (inventory.fireball > 0) {
+        inventory.fireball -= 1;
+        projectiles.push(new Projectile());
+      }
+    }
+
+    // Use a med kit from the inventory to restore health. A med kit
+    // heals a fixed amount and cannot exceed MAX_HEALTH. The count of
+    // med kits is decreased when used.
+    function useMedKit() {
+      if (inventory.medKit > 0 && health < MAX_HEALTH) {
+        inventory.medKit -= 1;
+        health = Math.min(MAX_HEALTH, health + MEDKIT_HEAL);
+      }
+    }
+
+    // Restart button
+    restartBtn.addEventListener('click', () => {
+      startGame();
+    });
+
+    // Start automatically on load
+    window.onload = startGame;
+  </script>
+</body>
+</html>
